@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -23,6 +26,7 @@ jobs:
         run: xcodegen generate
 
       - name: Build (unsigned)
+        id: build
         run: |
           set -o pipefail
           xcodebuild \
@@ -33,9 +37,11 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+          echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Package unsigned ipa
+        if: success() && steps.build.outputs.exit == '0'
         run: |
           mkdir -p out/Payload
           cp -R build/Build/Products/Release-iphoneos/GravityWell.app out/Payload/
@@ -44,9 +50,39 @@ jobs:
           ls -lh GravityWell.ipa
           shasum -a 256 GravityWell.ipa
 
-      - name: Upload ipa
+      - name: Publish ipa as a public release
+        if: success() && steps.build.outputs.exit == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v0.1.${{ github.run_number }}"
+          cd out
+          shasum -a 256 GravityWell.ipa > GravityWell.ipa.sha256
+          gh release create "$TAG" GravityWell.ipa GravityWell.ipa.sha256 \
+            --title "GravityWell $TAG" \
+            --notes "Unsigned device build. Sign with Sideloadly using your own Apple ID."
+
+      - name: Commit compiler errors so they are readable without a token
+        if: failure() || steps.build.outputs.exit != '0'
+        run: |
+          {
+            echo "run: ${{ github.run_number }}"
+            echo "exit: ${{ steps.build.outputs.exit }}"
+            echo
+            grep -nE "error:" build.log 2>/dev/null | head -120 || true
+          } > errors.txt
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add errors.txt
+          git commit -m "build ${{ github.run_number }}: compiler errors [skip ci]" || true
+          git push || true
+
+      - name: Keep the raw log as an artifact either way
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GravityWell-ipa
-          path: out/GravityWell.ipa
-          if-no-files-found: error
+          name: build-log-${{ github.run_number }}
+          path: |
+            build.log
+            errors.txt
+          if-no-files-found: ignore
